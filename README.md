@@ -13,13 +13,13 @@ machine that has never seen a network.
 No vendor binaries are redistributed. Packages are fetched from NVIDIA's own
 repositories under your entitlement.
 
-> **Status: 0.1.0, early release.** The resolution rules documented below come
-> from production air-gapped deployments. This modular codebase is a fresh
-> implementation of those rules and is still being re-verified platform by
-> platform; the table under [Supported platforms](#supported-platforms)
-> reflects the rules' field history, not a completed test pass of this
-> release. Run it on a non-critical build host first and please report
-> anything that breaks.
+> **Status: 0.2.0.** Verified end to end on RHEL 9.8 with an NVIDIA A40: built
+> on an online host, installed offline on a host running a different kernel,
+> and checked after reboot (driver, CUDA, cuDNN, NCCL, DCGM, Container Toolkit,
+> DOCA/OFED). Ubuntu 24.04 builds and installs the driver bundle in testing.
+> Other rows in [Supported platforms](#supported-platforms) are built and
+> dry-run verified but not yet installed on hardware. Please report anything
+> that breaks.
 
 ---
 
@@ -88,6 +88,8 @@ sudo bash all_check.sh
 | Flag | Effect |
 |------|--------|
 | `AIRGAP_GPU_NONINTERACTIVE=1` | Skip the checklist, build the default stack |
+| `AIRGAP_GPU_DRIVER=X.Y.Z` | Driver version for an unattended build (also `_CUDA`, `_CTK`, `_CUDNN`, `_NCCL`, `_DCGM`, `_DOCA`) |
+| `AIRGAP_GPU_COMPONENTS="driver,cuda"` | Build a subset of the stack unattended |
 | `KERNEL=<uname -r>` | Bundle `kernel-devel` for the target's kernel |
 | `CUDA_FULL_TOOLKIT=1` | Full CUDA toolkit meta instead of the slim set |
 

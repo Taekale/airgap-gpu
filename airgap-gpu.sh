@@ -7,6 +7,8 @@
 # Usage:
 #   sudo ./airgap-gpu.sh                      interactive
 #   sudo AIRGAP_GPU_NONINTERACTIVE=1 ./airgap-gpu.sh
+#       optional: AIRGAP_GPU_COMPONENTS="driver,cuda"  AIRGAP_GPU_DRIVER=X.Y.Z
+#                 AIRGAP_GPU_CUDA=13-2  (also _CTK _CUDNN _NCCL _DCGM _DOCA)
 #   sudo ./airgap-gpu.sh --activate <key>     register this build machine
 #   sudo ./airgap-gpu.sh --deactivate         release this machine's seat
 #
@@ -15,7 +17,7 @@
 
 set -euo pipefail
 
-readonly AIRGAP_GPU_VERSION="0.1.0"
+readonly AIRGAP_GPU_VERSION="0.2.0"
 readonly SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly LIB_DIR="${SELF_DIR}/lib"
 readonly PRO_DIR="${SELF_DIR}/pro"
@@ -73,6 +75,13 @@ BUNDLE_NAME="${PLATFORM_PREFIX}_bundle"
 BUNDLE_DIR="${WORKDIR}/${BUNDLE_NAME}"
 OUT_TAR="${WORKDIR}/${BUNDLE_NAME}.tar.gz"
 
+# A run that failed before downloading anything leaves a directory holding
+# only logs. Clearing it is safe and saves the operator a manual step.
+if [ -d "$BUNDLE_DIR" ] && [ ! -f "$OUT_TAR" ] \
+   && [ -z "$(find "$BUNDLE_DIR/packages" -type f \( -name '*.rpm' -o -name '*.deb' \) -print -quit 2>/dev/null)" ]; then
+    rm -rf "$BUNDLE_DIR"
+fi
+
 # Refuse to overwrite. A half-overwritten bundle is indistinguishable from a
 # complete one until it fails on the target, where nothing can be checked.
 if [ -d "$BUNDLE_DIR" ] || [ -f "$OUT_TAR" ]; then
@@ -93,6 +102,37 @@ TRACE_LOG="${BUNDLE_DIR}/trace.log"
 MANIFEST="${BUNDLE_DIR}/manifest.tsv"
 : >"$BUILD_LOG"; : >"$TRACE_LOG"; : >"$MANIFEST"
 
+# Never exit without saying why. Under `set -e` an unguarded non-zero status
+# ends the run with no message at all; this names the place it happened.
+#
+# The ERR trap only RECORDS the place. It also fires for failures inside
+# command substitutions whose result the caller handles, so printing from it
+# floods the console with errors that are not errors. The EXIT trap prints
+# the recorded place only when the run really ends non-zero without die.
+set -E
+_LAST_ERR=""
+_MAIN_PID=$$
+_DIE_MARK="${BUNDLE_DIR}/.died"
+export _DIE_MARK
+_on_err() {
+    local rc=$?
+    [ "$BASHPID" = "$_MAIN_PID" ] || return 0
+    _LAST_ERR="exit ${rc} at ${BASH_SOURCE[1]##*/}:${BASH_LINENO[0]}: ${BASH_COMMAND}"
+}
+_on_exit() {
+    local rc=$?
+    rm -rf "${_DEB_STUB_DIR:-/nonexistent-airgap-gpu}" 2>/dev/null || true
+    [ "$BASHPID" = "$_MAIN_PID" ] || return 0
+    if [ "$rc" -ne 0 ] && [ ! -e "$_DIE_MARK" ]; then
+        printf '\n[ERROR] Unexpected failure: %s\n' "${_LAST_ERR:-exit ${rc}}" >&2
+        printf '        Details: %s and %s\n' "$BUILD_LOG" "$TRACE_LOG" >&2
+        printf '[ERROR] unexpected failure: %s\n' "${_LAST_ERR:-exit ${rc}}" >>"$BUILD_LOG" 2>/dev/null || true
+    fi
+    rm -f "$_DIE_MARK" 2>/dev/null || true
+}
+trap _on_err ERR
+trap _on_exit EXIT
+
 log_start_trace
 
 log "airgap-gpu ${AIRGAP_GPU_VERSION}"
@@ -106,7 +146,7 @@ license_report
 PRO_LOADED=0
 if license_pro_enabled && [ -d "$PRO_DIR" ]; then
     for _mod in isolation minorguard kernel cuda ctk cudnn nccl dcgm \
-                fabricmanager doca verify; do
+                fabricmanager doca verify postinstall; do
         if [ -r "${PRO_DIR}/${_mod}.sh" ]; then
             # shellcheck disable=SC1090
             . "${PRO_DIR}/${_mod}.sh"
@@ -227,6 +267,12 @@ blank
 say "Bundle: ${OUT_TAR}"
 say "Log:    ${BUILD_LOG}"
 blank
+if [ -s "${BUNDLE_DIR}/kernels.txt" ]; then
+    say "Installs on targets running kernel:"
+    sed 's/^/  /' "${BUNDLE_DIR}/kernels.txt"
+    say "  (another kernel: rebuild with KERNEL=<uname -r of the target>)"
+    blank
+fi
 say "On the air-gapped target:"
 say "  tar -xzf ${BUNDLE_NAME}.tar.gz"
 say "  cd ${BUNDLE_NAME} && sudo bash install_offline.sh"
