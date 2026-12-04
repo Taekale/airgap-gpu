@@ -47,7 +47,6 @@ pkg_rhel_latest() {
 # ---------------------------------------------------------------------------
 _DEB_STUB_DIR="$(mktemp -d /tmp/airgap-gpu-stub.XXXXXX 2>/dev/null || printf '/tmp/airgap-gpu-stub.%s' "$$")"
 mkdir -p "$_DEB_STUB_DIR" 2>/dev/null || true
-trap 'rm -rf "$_DEB_STUB_DIR" 2>/dev/null || true' EXIT
 
 # Print "<package> <version>" for every stub version of the named packages.
 deb_stub_scan() {
@@ -234,7 +233,7 @@ _bundle_download_rhel() {
     local -a extras=(gcc make binutils perl elfutils-libelf-devel)
     local pkg
     for pkg in "kernel-headers-${PLATFORM_KERNEL}" "kernel-devel-${PLATFORM_KERNEL}" dkms; do
-        if repo_rpm_query "$pkg" 2>/dev/null | grep -q .; then
+        if dnf_has_output repo_rpm_query "$pkg"; then
             extras+=("$pkg")
         else
             warn "  ${pkg} is not in any repository; skipping."
@@ -247,6 +246,8 @@ _bundle_download_rhel() {
         --downloaddir="$PKG_DIR" \
         "${kexcl[@]}" "${extras[@]}" \
         >>"$BUILD_LOG" 2>&1 || warn "  some build extras were unavailable (non-fatal)"
+
+    _bundle_kernel_devel_rhel
 
     find "$PKG_DIR" -type f -name '*.i686.rpm' -delete 2>/dev/null || true
 
@@ -278,7 +279,9 @@ _bundle_download_ubuntu() {
     local -a names=()
     local t
     for t in "${DEB_TARGETS[@]}"; do names+=("${t%%=*}"); done
-    names+=(dkms build-essential "linux-headers-${PLATFORM_KERNEL}")
+    names+=(dkms build-essential)
+    _bundle_headers_pkg_ubuntu
+    [ -n "$_BUNDLE_HEADERS_PKG" ] && names+=("$_BUNDLE_HEADERS_PKG")
 
     log "Downloading packages and dependencies..."
     _apt_wait_lock 300
@@ -320,6 +323,25 @@ _bundle_download_ubuntu() {
     count=$(find "$PKG_DIR" -maxdepth 1 -name '*.deb' | wc -l)
     [ "$count" -eq 0 ] && die "No .deb files were collected. See ${BUILD_LOG}."
     log "  ${count} .deb files collected."
+}
+
+# Headers for the build host's running kernel, when a repository carries
+# them. A custom or vendor kernel (cloud images, container hosts) has no
+# linux-headers package; failing the whole build over that helps nobody,
+# because the target's kernel is what DKMS compiles against.
+_BUNDLE_HEADERS_PKG=""
+_BUNDLE_HEADERS_CHECKED=0
+_bundle_headers_pkg_ubuntu() {
+    [ "$_BUNDLE_HEADERS_CHECKED" -eq 1 ] && return 0
+    _BUNDLE_HEADERS_CHECKED=1
+    local pkg="linux-headers-${PLATFORM_KERNEL}"
+    if apt-cache show "$pkg" >/dev/null 2>&1; then
+        _BUNDLE_HEADERS_PKG="$pkg"
+        return 0
+    fi
+    warn "  ${pkg} is not in any repository; kernel headers are NOT in this bundle."
+    warn "  The target needs linux-headers for its own kernel before the DKMS build."
+    return 0
 }
 
 _bundle_apt_fetch() {
@@ -446,7 +468,9 @@ _bundle_force_download_deps() {
 
     # Component modules add packages here whose dependency trees would
     # otherwise be skipped because the build host already has them installed.
-    local -a roots=(dkms build-essential "linux-headers-${PLATFORM_KERNEL}")
+    local -a roots=(dkms build-essential)
+    _bundle_headers_pkg_ubuntu
+    [ -n "$_BUNDLE_HEADERS_PKG" ] && roots+=("$_BUNDLE_HEADERS_PKG")
     [ "${#DEB_FORCE_DOWNLOAD[@]}" -gt 0 ] && roots+=("${DEB_FORCE_DOWNLOAD[@]}")
 
     local recurse
@@ -493,8 +517,6 @@ _bundle_apt_diagnostics() {
     blank
     say "  Dependency diagnostics"
     say "  ----------------------"
-    tail -n 40 "$BUILD_LOG" 2>/dev/null | grep -E '^(E:|N:|W:|The following|  )' | tail -20 | sed 's/^/    /' || true
-    blank
     DEBIAN_FRONTEND=noninteractive apt-get install -s --no-install-recommends "$@" 2>&1 \
         | grep -E '^(E:|N:|The following|  [a-zA-Z])' | head -30 | sed 's/^/    /' || true
     blank
@@ -511,14 +533,104 @@ _bundle_purge_kernel_bodies() {
         [ -f "$f" ] || continue
         name=$(rpm -qp --queryformat '%{NAME}' "$f" 2>/dev/null || true)
         case "$name" in
+            kernel-devel-matched)
+                # Kept for the kernels this bundle supports: dkms requires it,
+                # and the build for kernel X requires kernel-core X, which the
+                # target already runs. Any other build would pull a new kernel.
+                _bundle_kernel_supported "$f" && continue
+                rm -f "$f"; purged=$((purged + 1)) ;;
             kernel|kernel-core|kernel-modules|kernel-modules-core| \
-            kernel-modules-extra|kernel-devel-matched|kernel-uki-virt)
+            kernel-modules-extra|kernel-uki-virt)
                 rm -f "$f"; purged=$((purged + 1)) ;;
         esac
     done
     [ "$purged" -gt 0 ] && \
         warn "  removed ${purged} kernel package(s); the target keeps its own kernel."
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# Target kernels
+#
+# The NVIDIA kmod is built by DKMS on the target, against the RUNNING kernel.
+# That needs kernel-devel, kernel-headers and (for EPEL's dkms) the
+# kernel-devel-matched meta, all at exactly that kernel's version. The
+# air-gapped target cannot fetch them, so the bundle carries them for:
+#
+#   - this build host's kernel
+#   - the minor release's GA kernel, which is what a target installed from
+#     the ISO and never updated runs (the most common air-gapped case)
+#   - KERNEL=a,b,... when given
+#
+# The list lands in kernels.txt; the installer refuses up front, before
+# changing anything, on a kernel the bundle cannot serve.
+# ---------------------------------------------------------------------------
+BUNDLE_KERNELS=()
+
+_bundle_kernel_normalize() {
+    case "$1" in
+        *.x86_64|*.aarch64|*.noarch) printf '%s' "$1" ;;
+        *) printf '%s.%s' "$1" "$PLATFORM_ARCH" ;;
+    esac
+}
+
+_bundle_ga_kernel_rhel() {
+    [ -n "$PLATFORM_MINOR" ] || return 0
+    repo_rpm_query ${PLATFORM_RELEASEVER_OPT} --showduplicates \
+        --qf '%{version}-%{release}.%{arch}' kernel-devel \
+        | grep -E "\.el${PLATFORM_MAJOR}_${PLATFORM_MINOR}\.${PLATFORM_ARCH}\$" \
+        | sort -V | head -n1 || true
+}
+
+_bundle_kernel_devel_rhel() {
+    local -a wanted=("$PLATFORM_KERNEL")
+    local ga k
+    ga=$(_bundle_ga_kernel_rhel)
+    [ -n "$ga" ] && wanted+=("$ga")
+    if [ -n "${KERNEL:-${TARGET_KERNEL:-}}" ]; then
+        local -a extra
+        IFS=', ' read -r -a extra <<<"${KERNEL:-${TARGET_KERNEL:-}}"
+        for k in ${extra[0]+"${extra[@]}"}; do
+            [ -n "$k" ] && wanted+=("$(_bundle_kernel_normalize "$k")")
+        done
+    fi
+
+    log "Kernel development packages (DKMS builds against the target's kernel)..."
+    local -A seen=()
+    for k in "${wanted[@]}"; do
+        [ -n "${seen[$k]:-}" ] && continue
+        seen[$k]=1
+        # No --resolve: their own dependencies are covered by the toolchain
+        # set, and resolving kernel-devel-matched would pull kernel-core.
+        dnf -y ${PLATFORM_RELEASEVER_OPT} download \
+            --setopt='*.skip_if_unavailable=1' --downloaddir="$PKG_DIR" \
+            "kernel-devel-${k}" "kernel-headers-${k}" "kernel-devel-matched-${k}" \
+            >>"$BUILD_LOG" 2>&1 || true
+        if [ -f "${PKG_DIR}/kernel-devel-${k}.rpm" ]; then
+            BUNDLE_KERNELS+=("$k")
+            local tag=""
+            [ "$k" = "$PLATFORM_KERNEL" ] && tag=" (build host)"
+            [ "$k" = "$ga" ] && tag="${tag} (GA)"
+            log "  ${k}${tag}"
+            [ -f "${PKG_DIR}/kernel-devel-matched-${k}.rpm" ] \
+                || warn "    kernel-devel-matched-${k} unavailable; dkms may need it from the ISO."
+        else
+            warn "  ${k}: kernel-devel not downloadable; targets on this kernel are NOT supported."
+        fi
+    done
+    printf '%s\n' ${BUNDLE_KERNELS[0]+"${BUNDLE_KERNELS[@]}"} >"${BUNDLE_DIR}/kernels.txt"
+    [ "${#BUNDLE_KERNELS[@]}" -gt 0 ] \
+        || die "kernel-devel could not be bundled for any kernel. See ${BUILD_LOG}."
+    return 0
+}
+
+_bundle_kernel_supported() {
+    local v k
+    v=$(rpm -qp --queryformat '%{VERSION}-%{RELEASE}.%{ARCH}' "$1" 2>/dev/null || true)
+    for k in ${BUNDLE_KERNELS[0]+"${BUNDLE_KERNELS[@]}"}; do
+        [ "$v" = "$k" ] && return 0
+    done
+    return 1
 }
 
 # NVIDIA also publishes precompiled kmods whose names embed one exact kernel
@@ -593,13 +705,14 @@ die() { printf '%s ERROR: %s\n' "\$(date '+%H:%M:%S')" "\$1"; exit 1; }
 RUNNING_KERNEL="\$(uname -r)"
 say "Target: \$PRETTY_NAME, kernel \$RUNNING_KERNEL"
 
-say "Blacklisting nouveau..."
-cat >/etc/modprobe.d/blacklist-nouveau.conf <<'EOF'
-blacklist nouveau
-options nouveau modeset=0
-EOF
-command -v dracut >/dev/null 2>&1 && dracut --force >/dev/null 2>&1 || true
-command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u >/dev/null 2>&1 || true
+blacklist_nouveau() {
+    say "Blacklisting nouveau..."
+    mkdir -p /etc/modprobe.d
+    printf 'blacklist nouveau\noptions nouveau modeset=0\n' >/etc/modprobe.d/blacklist-nouveau.conf
+    command -v dracut >/dev/null 2>&1 && dracut --force >/dev/null 2>&1 || true
+    command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u >/dev/null 2>&1 || true
+    return 0
+}
 
 INSTALLER
 
@@ -619,6 +732,29 @@ BASE=$(dnf repolist enabled 2>/dev/null | awk 'NR>1 {print $1}' \
        | grep -iE 'baseos|appstream' | paste -sd, - || true)
 [ -n "$BASE" ] && REPO_OPTS="--disablerepo=* --enablerepo=airgap-gpu,${BASE}"
 
+# A local ISO repository that is configured but not mounted (the usual state
+# after a reboot) makes every dnf call fail, even when the bundle alone has
+# everything needed. Drop such a repository and carry on; if a package truly
+# needs it, the install step names the package and this note says why.
+BASE_OK=""
+BASE_DROPPED=""
+for r in $(printf '%s' "$BASE" | tr ',' ' '); do
+    if dnf -q --disablerepo='*' --enablerepo="$r" makecache >/dev/null 2>&1; then
+        BASE_OK="${BASE_OK:+${BASE_OK},}${r}"
+    else
+        BASE_DROPPED="${BASE_DROPPED} ${r}"
+    fi
+done
+if [ -n "$BASE_DROPPED" ]; then
+    say "Note: enabled but unreadable, not used:${BASE_DROPPED}"
+    say "  (an install ISO that is not mounted). The bundle is used on its own;"
+    say "  if a package below is reported missing, mount the ISO and re-run."
+fi
+BASE="$BASE_OK"
+REPO_OPTS="--disablerepo=* --enablerepo=airgap-gpu${BASE:+,${BASE}}"
+dnf -q --disablerepo='*' --enablerepo=airgap-gpu makecache >/dev/null 2>&1 \
+    || { rm -f /etc/yum.repos.d/airgap-gpu.repo; die "The bundle repository in $DIR/packages cannot be read."; }
+
 # Lock the running kernel. The bundle ships no kernel, but the ISO or a base
 # repo may carry a newer one; booting it would strand every module built here.
 KERNEL_LOCK="--setopt=exclude=kernel,kernel-core,kernel-modules,kernel-modules-core,kernel-modules-extra,kernel-uki-virt"
@@ -626,18 +762,60 @@ KERNEL_BEFORE="$(uname -r)"
 
 dnf clean all >/dev/null 2>&1 || true
 
+# ---------------------------------------------------------------------------
+# Preflight: nothing on the system has been changed yet.
+#
+# The driver module is compiled here, against the running kernel, so that
+# kernel's development packages must be installed already, in this bundle,
+# or on an enabled local repository such as the install ISO.
+# ---------------------------------------------------------------------------
+kpkg_available() {
+    rpm -q "$1" >/dev/null 2>&1 && return 0
+    local hit
+    # shellcheck disable=SC2086
+    hit=$(dnf -q $REPO_OPTS repoquery "$1" 2>/dev/null || true)
+    [ -n "$hit" ]
+}
+MISSING_K=""
+for p in "kernel-devel-${RUNNING_KERNEL}" "kernel-devel-matched-${RUNNING_KERNEL}"; do
+    kpkg_available "$p" || MISSING_K="${MISSING_K} ${p}"
+done
+if [ -n "$MISSING_K" ]; then
+    rm -f /etc/yum.repos.d/airgap-gpu.repo
+    SUPPORTED=$(sed 's/^/     /' "$DIR/kernels.txt" 2>/dev/null || echo "     (unknown)")
+    die "This bundle cannot build the driver for the running kernel.
+
+   Running kernel : ${RUNNING_KERNEL}
+   Missing        :${MISSING_K}
+   Bundle supports:
+${SUPPORTED}
+
+   Nothing was changed on this system. Either:
+     1) rebuild on the online build host for this kernel:
+          sudo KERNEL=${RUNNING_KERNEL} bash airgap-gpu.sh
+     2) or mount this release's install ISO as a local repository
+        (its repo ids must contain 'baseos' / 'appstream') if this
+        kernel is the ISO's own kernel, then re-run."
+fi
+say "Kernel ${RUNNING_KERNEL}: development packages available."
+
+blacklist_nouveau
+
 # The CUDA repo ships nvidia-driver as a DNF module; an enabled default stream
 # makes dnf filter out the DKMS kmods with no useful diagnostic.
 dnf -y $REPO_OPTS module reset nvidia-driver >/dev/null 2>&1 || true
 
 say "Installing build dependencies..."
-dnf -y $REPO_OPTS $KERNEL_LOCK install \
-    gcc make perl binutils elfutils-libelf-devel \
-    "kernel-devel-${RUNNING_KERNEL}" "kernel-headers-${RUNNING_KERNEL}" \
-    >/dev/null 2>&1 || true
-
-rpm -q "kernel-devel-${RUNNING_KERNEL}" >/dev/null 2>&1 \
-  || say "WARNING: kernel-devel-${RUNNING_KERNEL} is absent; the DKMS build may fail."
+# shellcheck disable=SC2086
+if ! dnf -y $REPO_OPTS $KERNEL_LOCK install \
+        gcc make perl binutils elfutils-libelf-devel \
+        "kernel-devel-${RUNNING_KERNEL}" "kernel-headers-${RUNNING_KERNEL}" \
+        "kernel-devel-matched-${RUNNING_KERNEL}" \
+        >"$DIR/install-deps.log" 2>&1; then
+    grep -iE 'problem|nothing provides|requires|conflict|error' "$DIR/install-deps.log" \
+        | head -12 | sed 's/^/   /' || true
+    die "Build dependencies did not install; see $DIR/install-deps.log"
+fi
 
 say "Installing the NVIDIA stack..."
 # shellcheck disable=SC2086
@@ -653,6 +831,7 @@ else
 fi
 INSTALLER_RHEL
     else
+        printf 'blacklist_nouveau\n' >>"$out"
         cat >>"$out" <<'INSTALLER_DEB'
 export DEBIAN_FRONTEND=noninteractive
 
@@ -675,6 +854,14 @@ for lst in /etc/apt/sources.list.d/*.list; do
         sed -i 's|^\(deb\|deb-src\)[[:space:]]|# AIRGAP-DISABLED &|' "$lst"
     fi
 done
+# Ubuntu 24.04 keeps its archive entries in deb822 form (ubuntu.sources).
+# Those have no "deb" line to comment out, so the file is moved aside whole.
+mkdir -p "$BACKUP/deb822"
+for src in /etc/apt/sources.list.d/*.sources; do
+    if grep -qE '(archive|security|ports|cdn)\.ubuntu\.com|debian\.org' "$src" 2>/dev/null; then
+        mv -f "$src" "$BACKUP/deb822/"
+    fi
+done
 
 restore_sources() {
     [ -f "$BACKUP/sources.list" ] && cp -f "$BACKUP/sources.list" /etc/apt/sources.list
@@ -682,8 +869,14 @@ restore_sources() {
         [ -f "$f" ] && [ "$(basename "$f")" != "sources.list" ] \
             && cp -f "$f" "/etc/apt/sources.list.d/$(basename "$f")"
     done
+    for f in "$BACKUP"/deb822/*.sources; do
+        [ -f "$f" ] && mv -f "$f" "/etc/apt/sources.list.d/$(basename "$f")"
+    done
     rm -rf "$BACKUP"
     rm -f /etc/apt/preferences.d/airgap-gpu-pin
+    # A file:// source left behind breaks every later apt-get update once the
+    # bundle directory is deleted.
+    rm -f /etc/apt/sources.list.d/airgap-gpu.list
     say "Restored the original apt sources."
 }
 trap restore_sources EXIT
@@ -721,6 +914,12 @@ say "Installing the NVIDIA stack..."
 apt-get install -y --reinstall --allow-downgrades --no-install-recommends \
     --allow-unauthenticated "${APT_OPTS[@]}" $INSTALL_LIST
 INSTALLER_DEB
+    fi
+
+    # Component configuration, service enablement and the DOCA install are
+    # contributed by the licensed modules when they are loaded.
+    if declare -F postinstall_write >/dev/null 2>&1; then
+        postinstall_write "$out"
     fi
 
     cat >>"$out" <<'INSTALLER_TAIL'
@@ -772,7 +971,14 @@ CHECKER
         cat >>"$out" <<'CHECKER'
 
 head_ "Fabric Manager"
-if systemctl list-unit-files 2>/dev/null | grep -q nvidia-fabricmanager; then
+NVSW=0
+if command -v lspci >/dev/null 2>&1 \
+   && lspci -n -d 10de: 2>/dev/null | awk '{print $2}' | grep -q '^0680'; then NVSW=1; fi
+FST=$(nvidia-smi -q 2>/dev/null | awk '/^ *Fabric *$/{f=1;next} f && /State/{print $NF; exit}' || true)
+[ -n "$FST" ] && [ "$FST" != "N/A" ] && NVSW=1
+if [ "$NVSW" -eq 0 ]; then
+    ok "no NVSwitch on this system; Fabric Manager not needed (installed, disabled)"
+elif systemctl list-unit-files 2>/dev/null | grep -q nvidia-fabricmanager; then
     state=$(systemctl is-active nvidia-fabricmanager 2>/dev/null || echo inactive)
     [ "$state" = active ] && ok "nvidia-fabricmanager running" || {
         bad "nvidia-fabricmanager is $state"
@@ -797,6 +1003,10 @@ else
     bad "dcgmi not found."
 fi
 CHECKER
+    fi
+
+    if declare -F postinstall_write_checker >/dev/null 2>&1; then
+        postinstall_write_checker "$out"
     fi
 
     printf '\nprintf "\\n== check complete ==\\n"\n' >>"$out"

@@ -28,6 +28,23 @@ repo_rpm_query() {
     dnf --setopt='*.skip_if_unavailable=1' repoquery "$@" 2>>"${BUILD_LOG:-/dev/null}"
 }
 
+# True when a dnf query prints at least one line.
+#
+# Never write `dnf ... | grep -q .` for this. grep -q exits on the first
+# match, dnf is killed by SIGPIPE while still printing, and under pipefail
+# the pipeline reports failure for a package that exists. The result is
+# intermittent: it depends on how much output dnf had left to write.
+#
+# "Prints a line" means a package line (name-epoch:version-release.arch), not
+# any line: on a registered RHEL host the subscription-manager plugin writes
+# "Updating Subscription Management repositories." to stdout, which made
+# every probe succeed for packages that do not exist.
+dnf_has_output() {
+    local out
+    out=$("$@" 2>/dev/null || true)
+    grep -qE -- '-[0-9]+:[^[:space:]]+\.(x86_64|aarch64|noarch|i686|ppc64le|s390x)$' <<<"$out"
+}
+
 repo_prepare() {
     if [ "$PLATFORM_FAMILY" = "rhel" ]; then
         _repo_prepare_rhel
@@ -65,7 +82,9 @@ _repo_prepare_rhel() {
 
     # dkms lives in EPEL. Without it the build falls back to a prebuilt kmod,
     # which is fine, but say so rather than failing later for an unclear reason.
-    if ! dnf repolist enabled 2>/dev/null | grep -q '^epel'; then
+    local _repolist
+    _repolist=$(dnf repolist enabled 2>/dev/null || true)
+    if ! grep -q '^epel' <<<"$_repolist"; then
         log "  adding EPEL (provides dkms)..."
         dnf -y install \
             "https://dl.fedoraproject.org/pub/epel/epel-release-latest-${PLATFORM_MAJOR}.noarch.rpm" \
@@ -96,11 +115,13 @@ _repo_prepare_rhel() {
 # simply stopped. Detect it here, where the remedy can be stated.
 _repo_require_base_rhel() {
     local by_list=0 by_probe=0
-    dnf repolist enabled 2>/dev/null | grep -qiE 'baseos|appstream' && by_list=1
+    local _enabled
+    _enabled=$(dnf repolist enabled 2>/dev/null || true)
+    grep -qiE 'baseos|appstream' <<<"$_enabled" && by_list=1
 
     # Probe functionally with repoquery, not `dnf list --available`: glibc is
     # already installed, so --available reports nothing even on a healthy host.
-    repo_rpm_query -q glibc 2>/dev/null | grep -q . && by_probe=1
+    dnf_has_output repo_rpm_query -q glibc && by_probe=1
 
     [ "$by_list" -eq 1 ] || [ "$by_probe" -eq 1 ] && { log "  base repos available."; return 0; }
 
@@ -112,7 +133,7 @@ _repo_require_base_rhel() {
    dependencies cannot be resolved and the bundle would be unusable.
 
    Fix one of these, then re-run:
-     sudo subscription-manager register --auto-attach
+     sudo subscription-manager register
      sudo subscription-manager repos \\
        --enable rhel-${PLATFORM_MAJOR}-for-${PLATFORM_ARCH}-baseos-rpms \\
        --enable rhel-${PLATFORM_MAJOR}-for-${PLATFORM_ARCH}-appstream-rpms
@@ -139,8 +160,7 @@ _repo_health_rhel() {
         | grep -oE "Failed to download metadata for repo '[^']+'" \
         | sed "s/.*repo '//; s/'//" | sort -u | tr '\n' ' ' || true)
 
-    printf '%s\n' "$out" \
-        | grep -qiE 'GPG signature verification error|Bad GPG signature|repomd\.xml signature' \
+    grep -qiE 'GPG signature verification error|Bad GPG signature|repomd\.xml signature' <<<"$out" \
         && REPO_GPG_FAILURE=1
 
     if [ -z "$failed" ]; then

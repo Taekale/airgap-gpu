@@ -175,6 +175,10 @@ license_activate() {
             die "License key not found. Check for a transcription error, or
    confirm the key in the Polar customer portal."
             ;;
+        429)
+            die "The licensing service is rate-limiting requests (HTTP 429).
+   Wait a minute and run --activate again. Nothing was consumed."
+            ;;
         "")
             die "Could not reach the licensing service to activate.
 

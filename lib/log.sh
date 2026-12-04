@@ -35,6 +35,7 @@ warn() { _log_emit WARN  "$_C_WARN" "$1"; }
 # window and cannot iterate.
 die() {
     _log_emit ERROR "$_C_ERR" "$1"
+    [ -n "${_DIE_MARK:-}" ] && : >"$_DIE_MARK" 2>/dev/null || true
     exit "${2:-1}"
 }
 

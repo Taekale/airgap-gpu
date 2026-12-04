@@ -140,8 +140,9 @@ ${avail}"
                nvidia-driver-NVML; do
         local m
         m=$(_rhel_match_version "$sub")
-        [ -n "$m" ] && _rhel_add "$m" "sub(${sub})"
+        if [ -n "$m" ]; then _rhel_add "$m" "sub(${sub})"; fi
     done
+    return 0
 }
 
 # ===========================================================================
@@ -382,11 +383,18 @@ _ubuntu_child_matches_variant() {
     # they conflict with one another, so putting two in the pin file produces
     # the held-broken-packages failure this whole module exists to avoid.
     case "$child" in
-        "nvidia-dkms-${DRIVER_MAJOR}"*|"nvidia-kernel-source-${DRIVER_MAJOR}"*)
-            local want="nvidia-dkms-${DRIVER_MAJOR}${DRIVER_VARIANT}"
-            local want_src="nvidia-kernel-source-${DRIVER_MAJOR}${DRIVER_VARIANT}"
-            [ "$child" = "$want" ] || [ "$child" = "$want_src" ]
-            return $?
+        "nvidia-dkms-${DRIVER_MAJOR}"*|"nvidia-kernel-source-${DRIVER_MAJOR}"*|\
+        "nvidia-headless-${DRIVER_MAJOR}"*|"nvidia-headless-no-dkms-${DRIVER_MAJOR}"*)
+            # The headless metas are kernel-module bound as well:
+            # nvidia-headless-580-server depends on the closed
+            # nvidia-dkms-580-server, which conflicts with the -server-open
+            # module the selected variant installs.
+            local stem
+            for stem in nvidia-dkms nvidia-kernel-source \
+                        nvidia-headless nvidia-headless-no-dkms; do
+                [ "$child" = "${stem}-${DRIVER_MAJOR}${DRIVER_VARIANT}" ] && return 0
+            done
+            return 1
             ;;
     esac
 
@@ -399,7 +407,14 @@ _ubuntu_child_matches_variant() {
             case "$child" in
                 *-server) return 0 ;;   # the shared server userspace
                 *-open)   return 1 ;;   # a non-server open build
-                *)        return 0 ;;   # variant-neutral
+                *)
+                    # Unsuffixed is variant-neutral only when no -server twin
+                    # exists. The Ubuntu archive ships both libnvidia-gl-580
+                    # and libnvidia-gl-580-server; they conflict, and the
+                    # server meta depends on the -server one.
+                    _ubuntu_pkg_known "${child}-server" && return 1
+                    return 0
+                    ;;
             esac
             ;;
         -open)
@@ -415,6 +430,14 @@ _ubuntu_child_matches_variant() {
             esac
             ;;
     esac
+}
+
+# Package-name lookup against one cached `apt-cache pkgnames` listing.
+_UBUNTU_PKGNAMES=""
+_ubuntu_pkg_known() {
+    [ -n "$_UBUNTU_PKGNAMES" ] \
+        || _UBUNTU_PKGNAMES=$(apt-cache pkgnames 2>/dev/null | grep -E 'nvidia' | sort -u || true)
+    grep -qxF -- "$1" <<<"$_UBUNTU_PKGNAMES"
 }
 
 # With "pin-only", children are pinned but kept off the install list: the
@@ -435,6 +458,10 @@ _ubuntu_collect_children() {
             "nvidia-open-${DRIVER_MAJOR}"|"nvidia-fabricmanager-${DRIVER_MAJOR}"|\
             "libnvidia-nscq-${DRIVER_MAJOR}")
                 continue ;;
+        esac
+        # Fabric Manager pieces belong to the fabricmanager component.
+        case "$child" in
+            nvidia-fabricmanager-*) continue ;;
         esac
         _ubuntu_child_matches_variant "$child" || continue
         version=$(_ubuntu_version_any_origin "$child")
@@ -462,6 +489,7 @@ _ubuntu_collect_children() {
 
     log "  ${count} driver child packages pinned (variant: ${DRIVER_VARIANT:-none})"
     [ "$count" -eq 0 ] && warn "  No child packages matched — the install will almost certainly fail."
+    return 0
 }
 
 _ubuntu_driver_unavailable() {

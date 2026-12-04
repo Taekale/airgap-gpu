@@ -44,7 +44,51 @@ _select_defaults() {
         local c
         for c in cuda ctk cudnn fabricmanager nccl dcgm doca; do ENABLE[$c]=1; done
     fi
+    _select_env_overrides
     log "Non-interactive: building the default stack."
+}
+
+# Unattended builds (CI, cron) pick components and versions from the
+# environment:
+#
+#   AIRGAP_GPU_COMPONENTS="driver,cuda,ctk"    subset of the default stack
+#   AIRGAP_GPU_DRIVER=580.167.08               and likewise _CUDA, _CTK,
+#                                              _CUDNN, _NCCL, _DCGM, _DOCA
+#
+# A paid component named without an active license is dropped with a warning
+# rather than failing the build.
+_select_env_overrides() {
+    local key var value pattern
+    if [ -n "${AIRGAP_GPU_COMPONENTS:-}" ]; then
+        for key in "${!ENABLE[@]}"; do ENABLE[$key]=0; done
+        local -a wanted
+        IFS=', ' read -r -a wanted <<<"$AIRGAP_GPU_COMPONENTS"
+        for key in ${wanted[0]+"${wanted[@]}"}; do
+            [ -n "$key" ] || continue
+            [ -n "${ENABLE[$key]+x}" ] \
+                || die "AIRGAP_GPU_COMPONENTS: unknown component '${key}'.
+   Valid: driver cuda ctk cudnn fabricmanager nccl dcgm doca"
+            if [ "$key" != "driver" ] && [ "$PRO_LOADED" -ne 1 ]; then
+                warn "  ${key} needs a Pro license; skipped."
+                continue
+            fi
+            ENABLE[$key]=1
+        done
+    fi
+
+    for key in driver cuda ctk cudnn nccl dcgm doca; do
+        var="AIRGAP_GPU_${key^^}"
+        value="${!var:-}"
+        [ -n "$value" ] || continue
+        if [ "$key" = "cuda" ]; then
+            pattern='^[0-9]+-[0-9]+(-[0-9]+)?$'
+        else
+            pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+        fi
+        [[ "$value" =~ $pattern ]] \
+            || die "${var}=${value} is not a valid version (expected ${pattern})."
+        VERSIONS[$key]="$value"
+    done
 }
 
 _select_interactive() {

@@ -162,7 +162,7 @@ platform_release_minor_of() {
     printf '%s' "$1" \
         | grep -oE "el${PLATFORM_MAJOR}_[0-9]+" \
         | head -1 \
-        | sed -E "s/el${PLATFORM_MAJOR}_//"
+        | sed -E "s/el${PLATFORM_MAJOR}_//" || true
 }
 
 platform_require_root() {
