@@ -21,14 +21,18 @@
 #
 # Lapse behavior
 # --------------
-# A lapsed subscription does NOT disable the software. The operator keeps the
-# version they have and stops receiving updates. That promise is the reason
-# air-gapped operators will accept a subscription at all, so it is enforced
-# here rather than left to documentation: validation failures after a
-# successful activation downgrade to a warning.
+# Building with the Pro modules requires a subscription that is active now.
+# When it ends (cancelled, refunded, or the seat released), the Pro modules
+# stop loading and the build falls back to the free driver path.
 #
-# What activation does gate is the FIRST use. Without a successful activation
-# on this machine, the Pro modules are never loaded.
+# What a lapse does NOT touch: bundles already built, and systems already
+# installed from them. Air-gapped targets never contact the licensing
+# service, so they cannot be switched off, and should not be.
+#
+# Network trouble is not a lapse: when the service cannot be reached, a
+# build proceeds for LICENSE_OFFLINE_GRACE_DAYS after the last successful
+# check. A definite answer from the service (revoked, disabled, not found)
+# ends Pro immediately.
 
 : "${POLAR_API_BASE:=https://api.polar.sh/v1/customer-portal/license-keys}"
 
@@ -50,8 +54,11 @@
 # failures are routine; a network blip must not block a transfer window.
 : "${LICENSE_OFFLINE_GRACE_DAYS:=30}"
 
+: "${LICENSE_PORTAL_URL:=https://polar.sh/airgap-gpu/portal}"
+
 LICENSE_TIER=""         # solo | team | partner
 LICENSE_STATUS=""       # active | lapsed | grace | unlicensed
+LICENSE_LAPSE_UNREACHABLE=0
 LICENSE_KEY=""
 LICENSE_ACTIVATION_ID=""
 
@@ -191,7 +198,7 @@ license_activate() {
     esac
 }
 
-# Check the stored license. Prints status; never aborts for a lapse.
+# Check the stored license. Sets LICENSE_STATUS; never aborts the build.
 license_check() {
     if ! _license_state_read; then
         LICENSE_STATUS="unlicensed"
@@ -221,7 +228,8 @@ license_check() {
             return 0
             ;;
         403|404)
-            # Definitively rejected. The operator keeps the version they have.
+            # Definitively rejected: key revoked or disabled, or this
+            # machine's activation was released.
             LICENSE_STATUS="lapsed"
             return 0
             ;;
@@ -234,6 +242,7 @@ license_check() {
                 LICENSE_STATUS="grace"
             else
                 LICENSE_STATUS="lapsed"
+                LICENSE_LAPSE_UNREACHABLE=1
             fi
             return 0
             ;;
@@ -252,9 +261,15 @@ license_report() {
             warn "  the last successful check (within the ${LICENSE_OFFLINE_GRACE_DAYS}-day grace window)."
             ;;
         lapsed)
-            warn "License: subscription is not currently active."
-            warn "  This build proceeds with the modules already on this machine."
-            warn "  You will not receive matrix or rule updates until it is renewed."
+            if [ "${LICENSE_LAPSE_UNREACHABLE:-0}" -eq 1 ]; then
+                warn "License: the licensing service has not been reachable for more than"
+                warn "  ${LICENSE_OFFLINE_GRACE_DAYS} days. Pro modules are disabled until a check succeeds;"
+            else
+                warn "License: the subscription is not active. Pro modules are disabled;"
+            fi
+            warn "  this build uses the free driver path only."
+            warn "  Bundles already built and systems already installed are unaffected."
+            warn "  Renew at ${LICENSE_PORTAL_URL}, then build again."
             ;;
         unlicensed)
             log "License: none. Building with the free driver path only."
@@ -262,11 +277,11 @@ license_report() {
     esac
 }
 
-# True when Pro modules may be loaded. Activation is the gate, not currency:
-# a lapsed key still carries its last delivered modules.
+# True when Pro modules may be loaded: an active subscription, or one that
+# was active at the last successful check while the service is unreachable.
 license_pro_enabled() {
     case "$LICENSE_STATUS" in
-        active|grace|lapsed) return 0 ;;
+        active|grace) return 0 ;;
         *)                   return 1 ;;
     esac
 }
