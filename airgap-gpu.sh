@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-readonly AIRGAP_GPU_VERSION="0.2.0"
+readonly AIRGAP_GPU_VERSION="0.2.1"
 readonly SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly LIB_DIR="${SELF_DIR}/lib"
 readonly PRO_DIR="${SELF_DIR}/pro"

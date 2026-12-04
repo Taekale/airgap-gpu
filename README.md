@@ -13,7 +13,7 @@ machine that has never seen a network.
 No vendor binaries are redistributed. Packages are fetched from NVIDIA's own
 repositories under your entitlement.
 
-> **Status: 0.2.0.** Verified end to end on RHEL 9.8 with an NVIDIA A40: built
+> **Status: 0.2.1.** Verified end to end on RHEL 9.8 with an NVIDIA A40: built
 > on an online host, installed offline on a host running a different kernel,
 > and checked after reboot (driver, CUDA, cuDNN, NCCL, DCGM, Container Toolkit,
 > DOCA/OFED). Ubuntu 24.04 builds and installs the driver bundle in testing.
@@ -142,8 +142,10 @@ it produces a working driver bundle.
 | Verified compatibility matrix | — | yes |
 | Quarterly re-verification | — | yes |
 
-Pro is an annual subscription. **The version you have keeps working after it
-lapses** — you stop receiving updates, not the software.
+Pro is an annual subscription. Building with Pro needs it to be active: when
+it ends, new builds fall back to the free driver path. **Bundles you have
+already built, and the systems installed from them, keep working** — air-gapped
+targets never contact a license server.
 
 The subscription is not really for the code. Driver branches are reissued on a
 quarterly cadence and each one breaks in a new way; what you are paying for is
